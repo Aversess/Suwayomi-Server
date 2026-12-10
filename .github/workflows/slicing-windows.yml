@@ -1,0 +1,106 @@
+name: Slicing (Windows)
+
+# Phase 3 slicing and storage-recovery suites on real Windows hardware (NTFS). The Linux CI job
+# cannot stand in for this: directory rename semantics differ (see PHASE-2-WINDOWS-FS.md).
+# Windows compatibility may only be claimed once this job has run green.
+
+on:
+  pull_request:
+    paths:
+      - 'server/src/main/kotlin/suwayomi/tachidesk/slicing/**'
+      - 'server/src/main/kotlin/suwayomi/tachidesk/manga/impl/slicing/**'
+      - 'server/src/test/kotlin/suwayomi/tachidesk/slicing/**'
+      - 'server/src/test/kotlin/suwayomi/tachidesk/manga/impl/slicing/**'
+      - 'server/src/main/kotlin/suwayomi/tachidesk/manga/impl/download/**'
+      - 'server/src/main/kotlin/suwayomi/tachidesk/server/ServerSetup.kt'
+      - '.github/workflows/slicing-windows.yml'
+  push:
+    branches: [master, feature/native-webtoon-slicer]
+    paths:
+      - 'server/src/main/kotlin/suwayomi/tachidesk/slicing/**'
+      - 'server/src/main/kotlin/suwayomi/tachidesk/manga/impl/slicing/**'
+      - 'server/src/test/kotlin/suwayomi/tachidesk/slicing/**'
+      - 'server/src/test/kotlin/suwayomi/tachidesk/manga/impl/slicing/**'
+      - 'server/src/main/kotlin/suwayomi/tachidesk/manga/impl/download/**'
+      - 'server/src/main/kotlin/suwayomi/tachidesk/server/ServerSetup.kt'
+      - '.github/workflows/slicing-windows.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  slicing_windows:
+    name: Slicing tests on windows-latest
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: 'zulu'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Copy CI gradle.properties
+        shell: bash
+        run: |
+          mkdir -p ~/.gradle
+          cp .github/runner-files/ci-gradle.properties ~/.gradle/gradle.properties
+
+      - name: Compile server and tests
+        shell: bash
+        run: ./gradlew --no-daemon :server:compileKotlin :server:compileTestKotlin --stacktrace
+
+      - name: Run slicing and storage recovery tests
+        shell: bash
+        run: >
+          ./gradlew --no-daemon :server:test --stacktrace
+          --tests 'suwayomi.tachidesk.slicing.*'
+          --tests 'suwayomi.tachidesk.manga.impl.slicing.*'
+
+      - name: Summarise test results
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+          paths = sorted(glob.glob('server/build/test-results/test/TEST-*.xml'))
+          total = failed = errors = skipped = 0
+          for path in paths:
+              root = ET.parse(path).getroot()
+              total += int(root.get('tests', 0))
+              failed += int(root.get('failures', 0))
+              errors += int(root.get('errors', 0))
+              skipped += int(root.get('skipped', 0))
+              print(f"{root.get('name')}: {root.get('tests')} tests, {root.get('failures')} failed")
+          print(f"RESULT: {total} tests, {failed} failed, {errors} errored, {skipped} skipped")
+          if total == 0 or failed or errors:
+              sys.exit(1)
+          PY
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: slicing-windows-test-results
+          path: |
+            server/build/test-results/test
+            server/build/reports/tests/test
+          if-no-files-found: warn
+          retention-days: 14
