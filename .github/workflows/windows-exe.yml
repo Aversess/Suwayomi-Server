@@ -1,0 +1,38 @@
+name: Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/windows-exe.yml
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - name: Download the server jar
+        shell: pwsh
+        run: |
+          curl.exe -fL -o Suwayomi-Server.jar https://github.com/Aversess/Suwayomi-Server/releases/download/slice-test-1/Suwayomi-Server-v2.4.2-slice.jar
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Build the self-contained app image
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Move-Item Suwayomi-Server.jar dist/
+          jpackage --type app-image --name Suwayomi --input dist --main-jar Suwayomi-Server.jar --main-class suwayomi.tachidesk.MainKt --java-options "-Xmx2G"
+          Compress-Archive -Path Suwayomi -DestinationPath Suwayomi-Windows.zip
+
+      - name: Upload to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload slice-test-1 Suwayomi-Windows.zip --repo Aversess/Suwayomi-Server --clobber
