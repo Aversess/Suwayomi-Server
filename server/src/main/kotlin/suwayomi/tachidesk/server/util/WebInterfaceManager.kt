@@ -398,6 +398,17 @@ object WebInterfaceManager {
         val log =
             KotlinLogging.logger("${logger.name} doInitialSetup(flavor= ${flavor.uiName})")
 
+        // This fork bundles its own webUI (r3518 plus the slicing settings). Prefer it over the
+        // upstream release for the same revision so the fork's UI is what a fresh install gets.
+        if (flavor.isDefault()) {
+            try {
+                setupBundledWebUI()
+                return
+            } catch (e: Exception) {
+                log.warn(e) { "bundled webUI unavailable, downloading the compatible version" }
+            }
+        }
+
         val isLocalWebUIValid = !isInvalid && isLocalWebUIValid(flavor, applicationDirs.webUIRoot)
 
         /**

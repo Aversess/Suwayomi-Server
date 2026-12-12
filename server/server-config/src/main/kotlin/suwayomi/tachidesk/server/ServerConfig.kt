@@ -1147,6 +1147,14 @@ class ServerConfig(
         description = "List of extension store index URLs",
     )
 
+    val sliceImages: MutableStateFlow<Boolean> by BooleanSetting(
+        protoNumber = 98,
+        group = SettingGroup.DOWNLOADER,
+        privacySafe = true,
+        defaultValue = false,
+        description = "Slice downloaded webtoon pages into screen-sized images in a separate 'sliced' folder. Original downloads are never modified.",
+    )
+
     /** ****************************************************************** **/
     /**                                                                    **/
     /**                          Renamed settings                          **/

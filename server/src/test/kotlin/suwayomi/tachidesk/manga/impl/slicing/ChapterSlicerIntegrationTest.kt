@@ -14,6 +14,7 @@ import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import suwayomi.tachidesk.manga.impl.util.getChapterCbzPath
@@ -21,6 +22,7 @@ import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
 import suwayomi.tachidesk.manga.model.table.ChapterTable
 import suwayomi.tachidesk.server.ApplicationDirs
+import suwayomi.tachidesk.server.serverConfig
 import suwayomi.tachidesk.slicing.SyntheticPages
 import suwayomi.tachidesk.test.ApplicationTest
 import suwayomi.tachidesk.test.createLibraryManga
@@ -42,6 +44,27 @@ class ChapterSlicerIntegrationTest : ApplicationTest() {
     private val applicationDirs: ApplicationDirs by injectLazy()
 
     private val stateStore = SliceStateStore()
+
+    @Test
+    fun `slicing is skipped while the download setting is off`() =
+        runBlocking {
+            val (mangaId, chapterId) = newChapter("Slicer IT Disabled", "Chapter 1")
+            writePages(chapterFolder(mangaId, chapterId), listOf(2600))
+
+            val config = serverConfig.sliceImages
+            val previous = config.value
+            try {
+                config.value = false
+                assertNull(ChapterSlicer.sliceIfEnabled(mangaId, chapterId))
+                assertFalse(Files.exists(targetDir(mangaId, chapterId)))
+
+                config.value = true
+                val report = ChapterSlicer.sliceIfEnabled(mangaId, chapterId)
+                assertEquals(SliceStatus.DONE, report?.status, report?.error)
+            } finally {
+                config.value = previous
+            }
+        }
 
     @Test
     fun `folder download is sliced through the downloader paths`() =

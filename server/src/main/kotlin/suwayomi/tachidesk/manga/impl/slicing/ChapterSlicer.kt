@@ -11,6 +11,7 @@ import suwayomi.tachidesk.manga.impl.util.getChapterCbzPath
 import suwayomi.tachidesk.manga.impl.util.getChapterDownloadPath
 import suwayomi.tachidesk.manga.impl.util.getMangaDownloadDir
 import suwayomi.tachidesk.server.ApplicationDirs
+import suwayomi.tachidesk.server.serverConfig
 import uy.kohesive.injekt.injectLazy
 import java.io.File
 import java.nio.file.Path
@@ -52,17 +53,27 @@ object ChapterSlicer {
         mangaId: Int,
         chapterId: Int,
     ) {
+        if (!serverConfig.sliceImages.value) return
         val key = "$mangaId-$chapterId"
         if (!inFlight.add(key)) return
         scope.launch {
             try {
-                slice(mangaId, chapterId)
+                sliceIfEnabled(mangaId, chapterId)
             } catch (e: Throwable) {
                 logger.error(e) { "unexpected slicer failure for chapter $mangaId/$chapterId" }
             } finally {
                 inFlight.remove(key)
             }
         }
+    }
+
+    /** Slices only when the download setting is on; returns null otherwise so nothing is read or written. */
+    suspend fun sliceIfEnabled(
+        mangaId: Int,
+        chapterId: Int,
+    ): SliceReport? {
+        if (!serverConfig.sliceImages.value) return null
+        return slice(mangaId, chapterId)
     }
 
     /** Slices one chapter. Safe to call directly; it does its own recovery and duplicate check. */
