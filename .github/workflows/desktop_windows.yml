@@ -23,14 +23,16 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
-          distribution: temurin
-          java-version: 21
+          distribution: zulu
+          java-version: 25
       - name: Build the extension engine
         shell: bash
         run: |
           # Use the Android stubs branch of this repository: it matches this source tree.
           sed -i "s#github.com/Suwayomi/Suwayomi-Server/raw/android-jar/#github.com/${GITHUB_REPOSITORY}/raw/android-jar/#" build.gradle.kts
-          ./gradlew :server:shadowJar --no-daemon
+          mkdir -p ~/.gradle
+          cp .github/runner-files/ci-gradle.properties ~/.gradle/gradle.properties
+          ./gradlew :server:shadowJar --no-daemon --stacktrace
       - name: Build the interface
         working-directory: desktop
         env:
