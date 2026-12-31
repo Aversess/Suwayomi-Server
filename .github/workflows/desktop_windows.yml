@@ -48,7 +48,7 @@ jobs:
           cp "$(ls server/build/Suwayomi-Server-*.jar | head -1)" dist/engine/Suwayomi-Server.jar
           cp desktop/README.md dist/LISEZMOI.md
           cp LICENSE dist/
-          jlink --add-modules ALL-MODULE-PATH --strip-debug --no-man-pages --no-header-files --output dist/jre
+          jlink --module-path "$JAVA_HOME/jmods" --add-modules ALL-MODULE-PATH --strip-debug --no-man-pages --no-header-files --output dist/jre
       - uses: actions/upload-artifact@v4
         with:
           name: Suwayomi-Windows
