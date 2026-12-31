@@ -1,0 +1,485 @@
+//! Application state, background jobs and navigation.
+
+use crate::engine::{Engine, Result};
+use crate::local;
+use crate::model::*;
+use crate::store::{self, Progress, Settings};
+use crate::theme;
+use crate::ui::reader::Reader;
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Work done off the UI thread returns a closure that applies its result to the app.
+type Apply = Box<dyn FnOnce(&mut App) + Send>;
+type Job = Box<dyn FnOnce() -> Apply + Send>;
+
+struct Pool(Sender<Job>);
+
+impl Pool {
+    fn new(threads: usize, results: &Sender<Apply>, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel::<Job>();
+        let rx = Arc::new(Mutex::new(rx));
+        for _ in 0..threads {
+            let (rx, results, ctx) = (rx.clone(), results.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                loop {
+                    let job = rx.lock().unwrap().recv();
+                    let Ok(job) = job else { break };
+                    if results.send(job()).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Self(tx)
+    }
+
+    fn run(&self, job: impl FnOnce() -> Apply + Send + 'static) {
+        let _ = self.0.send(Box::new(job));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Library,
+    Browse,
+    Extensions,
+    Settings,
+}
+
+pub enum EngineState {
+    Off(String),
+    Starting,
+    Ready(Arc<Engine>),
+}
+
+pub enum Cover {
+    Loading,
+    Ready(TextureHandle),
+    Failed,
+}
+
+pub struct Details {
+    pub manga: Manga,
+    pub chapters: Vec<Chapter>,
+    pub loading: bool,
+}
+
+#[derive(Default)]
+pub struct Browse {
+    pub source: Option<Source>,
+    pub source_filter: String,
+    pub query: String,
+    pub kind: &'static str,
+    pub results: Vec<Manga>,
+    pub page: u32,
+    pub has_next: bool,
+    pub loading: bool,
+    generation: u64,
+}
+
+pub struct App {
+    pub settings: Settings,
+    pub tab: Tab,
+    pub engine: EngineState,
+    engine_generation: u64,
+    pub local: Vec<Manga>,
+    pub remote: Vec<Manga>,
+    pub library_filter: String,
+    pub details: Option<Details>,
+    pub reader: Option<Reader>,
+    pub sources: Vec<Source>,
+    pub browse: Browse,
+    pub extensions: Vec<Extension>,
+    pub extension_filter: String,
+    pub extension_lang: String,
+    pub extensions_loading: bool,
+    pub busy_extensions: HashSet<String>,
+    covers: HashMap<ImageRef, Cover>,
+    toast: Option<(String, Instant)>,
+    dirty_since: Option<Instant>,
+    results: Receiver<Apply>,
+    api: Pool,
+    images: Pool,
+    /// Single thread so progress updates reach the engine in order.
+    sync: Pool,
+    pub ctx: egui::Context,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        theme::apply(&ctx);
+        let (tx, results) = channel();
+        let mut app = Self {
+            settings: Settings::load(),
+            tab: Tab::Library,
+            engine: EngineState::Off(String::new()),
+            engine_generation: 0,
+            local: Vec::new(),
+            remote: Vec::new(),
+            library_filter: String::new(),
+            details: None,
+            reader: None,
+            sources: Vec::new(),
+            browse: Browse::default(),
+            extensions: Vec::new(),
+            extension_filter: String::new(),
+            extension_lang: "fr".into(),
+            extensions_loading: false,
+            busy_extensions: HashSet::new(),
+            covers: HashMap::new(),
+            toast: None,
+            dirty_since: None,
+            results,
+            api: Pool::new(3, &tx, &ctx),
+            images: Pool::new(4, &tx, &ctx),
+            sync: Pool::new(1, &tx, &ctx),
+            ctx,
+        };
+        app.scan_local();
+        app.start_engine();
+        app
+    }
+
+    pub fn toast(&mut self, message: impl Into<String>) {
+        self.toast = Some((message.into(), Instant::now()));
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    pub fn engine(&self) -> Option<Arc<Engine>> {
+        match &self.engine {
+            EngineState::Ready(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// Runs `work` against the engine and hands the result back to `done` on the UI thread.
+    fn call<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&Engine) -> Result<T> + Send + 'static,
+        done: impl FnOnce(&mut App, Result<T>) + Send + 'static,
+    ) {
+        let Some(engine) = self.engine() else {
+            return done(self, Err("Le moteur d'extensions n'est pas démarré (voir Réglages).".into()));
+        };
+        self.api.run(move || {
+            let result = work(&engine);
+            Box::new(move |app| done(app, result))
+        });
+    }
+
+    pub fn scan_local(&mut self) {
+        let dir = PathBuf::from(&self.settings.library_dir);
+        self.covers.retain(|k, _| matches!(k, ImageRef::Url(_)));
+        self.api.run(move || {
+            let found = local::scan(&dir);
+            Box::new(move |app| app.local = found)
+        });
+    }
+
+    pub fn start_engine(&mut self) {
+        if let Some(old) = self.engine() {
+            old.stop();
+        }
+        self.engine_generation += 1;
+        let generation = self.engine_generation;
+        let url = self.settings.server_url.trim().to_owned();
+        let java = self.settings.java.clone();
+        let jar = PathBuf::from(self.settings.engine_jar.trim());
+        self.remote.clear();
+        self.sources.clear();
+        self.extensions.clear();
+        self.browse = Browse::default();
+        if url.is_empty() && jar.as_os_str().is_empty() {
+            self.engine = EngineState::Off("Aucun moteur configuré : seuls les fichiers locaux sont disponibles.".into());
+            return;
+        }
+        self.engine = EngineState::Starting;
+        self.api.run(move || {
+            let started = if url.is_empty() {
+                Engine::start(&java, &jar, &store::data_dir().join("engine"))
+            } else {
+                Engine::connect(&url)
+            };
+            Box::new(move |app| {
+                // A newer start replaced this one; dropping the engine stops it.
+                if generation != app.engine_generation {
+                    return;
+                }
+                match started {
+                    Ok(engine) => {
+                        app.engine = EngineState::Ready(Arc::new(engine));
+                        app.refresh_remote();
+                    }
+                    Err(e) => app.engine = EngineState::Off(e),
+                }
+            })
+        });
+    }
+
+    pub fn refresh_remote(&mut self) {
+        self.call(
+            |e| Ok((e.library()?, e.sources()?)),
+            |app, result| match result {
+                Ok((library, sources)) => (app.remote, app.sources) = (library, sources),
+                Err(e) => app.toast(e),
+            },
+        );
+    }
+
+    /// Cached cover texture, requesting it on first use.
+    pub fn cover(&mut self, image: &ImageRef) -> Option<TextureHandle> {
+        match self.covers.get(image) {
+            Some(Cover::Ready(t)) => return Some(t.clone()),
+            Some(_) => return None,
+            None => {}
+        }
+        self.covers.insert(image.clone(), Cover::Loading);
+        let (key, engine, ctx) = (image.clone(), self.engine(), self.ctx.clone());
+        self.images.run(move || {
+            let texture = load_bytes(&key, engine.as_deref())
+                .and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string()))
+                .map(|img| {
+                    let small = img.thumbnail(360, 540).to_rgba8();
+                    let size = [small.width() as usize, small.height() as usize];
+                    ctx.load_texture("cover", ColorImage::from_rgba_unmultiplied(size, &small), TextureOptions::LINEAR)
+                });
+            Box::new(move |app| {
+                app.covers.insert(key, texture.map_or(Cover::Failed, Cover::Ready));
+            })
+        });
+        None
+    }
+
+    pub fn run_image_job(&self, job: impl FnOnce() -> Apply + Send + 'static) {
+        self.images.run(job);
+    }
+
+    // ----- series -----
+
+    pub fn open_manga(&mut self, manga: Manga) {
+        let key = manga.key.clone();
+        self.details = Some(Details { manga, chapters: Vec::new(), loading: true });
+        match key {
+            MangaKey::Local(path) => {
+                let mut chapters = local::chapters(&path);
+                for c in &mut chapters {
+                    if let ChapterKey::Local(p) = &c.key
+                        && let Some(progress) = self.settings.progress.get(&*p.to_string_lossy())
+                    {
+                        (c.read, c.last_page) = (progress.read, progress.page);
+                    }
+                }
+                if let Some(d) = &mut self.details {
+                    (d.chapters, d.loading) = (chapters, false);
+                }
+            }
+            MangaKey::Remote(id) => self.call(
+                move |e| e.details(id),
+                move |app, result| {
+                    let Some(d) = app.details.as_mut().filter(|d| d.manga.key == MangaKey::Remote(id)) else { return };
+                    d.loading = false;
+                    match result {
+                        Ok((manga, chapters, warning)) => {
+                            (d.manga, d.chapters) = (manga, chapters);
+                            if let Some(w) = warning {
+                                app.toast(format!("Actualisation impossible : {w}"));
+                            }
+                        }
+                        Err(e) => app.toast(e),
+                    }
+                },
+            ),
+        }
+    }
+
+    pub fn toggle_library(&mut self, id: i64, value: bool) {
+        self.call(
+            move |e| e.set_in_library(id, value),
+            move |app, result| match result {
+                Ok(()) => {
+                    if let Some(d) = app.details.as_mut().filter(|d| d.manga.key == MangaKey::Remote(id)) {
+                        d.manga.in_library = value;
+                    }
+                    app.refresh_remote();
+                }
+                Err(e) => app.toast(e),
+            },
+        );
+    }
+
+    // ----- reader -----
+
+    pub fn open_chapter(&mut self, index: usize) {
+        let Some(chapter) = self.details.as_ref().and_then(|d| d.chapters.get(index)).cloned() else { return };
+        let resume = if chapter.read { 0 } else { chapter.last_page };
+        let reader = Reader::new(index, chapter.name.clone(), resume);
+        let token = reader.token;
+        self.reader = Some(reader);
+        let done = move |app: &mut App, pages: Result<Vec<ImageRef>>| {
+            let Some(r) = app.reader.as_mut().filter(|r| r.token == token) else { return };
+            match pages {
+                Ok(pages) => r.set_pages(pages),
+                Err(e) => r.error = Some(e),
+            }
+        };
+        match chapter.key {
+            ChapterKey::Local(path) => self.api.run(move || {
+                let pages = local::pages(Path::new(&path)).map_err(|e| e.to_string());
+                Box::new(move |app| done(app, pages))
+            }),
+            ChapterKey::Remote(id) => self.call(move |e| e.pages(id), done),
+        }
+    }
+
+    pub fn save_progress(&mut self, chapter: usize, page: usize, read: bool) {
+        let Some(c) = self.details.as_mut().and_then(|d| d.chapters.get_mut(chapter)) else { return };
+        // Re-reading never un-marks a finished chapter.
+        let read = read || c.read;
+        (c.last_page, c.read) = (page, read);
+        match c.key.clone() {
+            ChapterKey::Local(path) => {
+                self.settings.progress.insert(path.to_string_lossy().into_owned(), Progress { page, read });
+                self.mark_dirty();
+            }
+            ChapterKey::Remote(id) => {
+                let Some(engine) = self.engine() else { return };
+                self.sync.run(move || {
+                    let result = engine.set_progress(id, page, read);
+                    Box::new(move |app| {
+                        if let Err(e) = result {
+                            app.toast(format!("Progression non enregistrée : {e}"));
+                        }
+                    })
+                });
+            }
+        }
+    }
+
+    // ----- sources & extensions -----
+
+    pub fn browse(&mut self, page: u32) {
+        let Some(source) = self.browse.source.clone() else { return };
+        self.browse.generation += 1;
+        let generation = self.browse.generation;
+        self.browse.loading = true;
+        if page == 1 {
+            self.browse.results.clear();
+        }
+        let (kind, query) = (self.browse.kind, self.browse.query.clone());
+        self.call(
+            move |e| e.browse(&source.id, kind, &query, page),
+            move |app, result| {
+                if generation != app.browse.generation {
+                    return;
+                }
+                app.browse.loading = false;
+                match result {
+                    Ok((mangas, has_next)) => {
+                        app.browse.results.extend(mangas);
+                        (app.browse.page, app.browse.has_next) = (page, has_next);
+                    }
+                    Err(e) => app.toast(e),
+                }
+            },
+        );
+    }
+
+    pub fn load_extensions(&mut self, add_repo: Option<String>) {
+        self.extensions_loading = true;
+        self.call(
+            move |e| {
+                if let Some(url) = add_repo {
+                    e.add_repo(&url)?;
+                }
+                e.extensions()
+            },
+            |app, result| {
+                app.extensions_loading = false;
+                match result {
+                    Ok(list) => app.extensions = list,
+                    Err(e) => app.toast(e),
+                }
+            },
+        );
+    }
+
+    pub fn change_extension(&mut self, pkg: String, action: &'static str) {
+        self.busy_extensions.insert(pkg.clone());
+        let id = pkg.clone();
+        self.call(
+            move |e| e.change_extension(&id, action),
+            move |app, result| {
+                app.busy_extensions.remove(&pkg);
+                if let Err(e) = result {
+                    app.toast(e);
+                }
+                app.load_extensions(None);
+                app.refresh_remote();
+            },
+        );
+    }
+
+    fn show_toast(&mut self, ctx: &egui::Context) {
+        let Some((message, at)) = &self.toast else { return };
+        if at.elapsed() > Duration::from_secs(6) {
+            self.toast = None;
+            return;
+        }
+        egui::Area::new(egui::Id::unique("toast")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -60.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            egui::Frame::new().fill(theme::HOVER).corner_radius(theme::RADIUS).inner_margin(14.0).show(ui, |ui| {
+                ui.set_max_width(520.0);
+                ui.label(message);
+            });
+        });
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(apply) = self.results.try_recv() {
+            apply(self);
+        }
+        // Batch progress writes instead of hitting the disk on every page turn.
+        if self.dirty_since.is_some_and(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.dirty_since = None;
+            if let Err(e) = self.settings.save() {
+                self.toast(format!("Impossible d'enregistrer : {e}"));
+            }
+        } else if self.dirty_since.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.reader.is_some() {
+            crate::ui::reader::show(self, ui);
+        } else {
+            crate::ui::shell(self, ui);
+        }
+        self.show_toast(&ui.ctx().clone());
+    }
+
+    fn on_exit(&mut self) {
+        let _ = self.settings.save();
+        crate::engine::kill_all();
+    }
+}
+
+pub fn load_bytes(image: &ImageRef, engine: Option<&Engine>) -> Result<Vec<u8>> {
+    match image {
+        ImageRef::File(p) => std::fs::read(p).map_err(|e| e.to_string()),
+        ImageRef::Zip(archive, name) => local::read_zip(archive, name).map_err(|e| e.to_string()),
+        ImageRef::Url(url) => engine.ok_or("Moteur arrêté")?.download(url),
+    }
+}
