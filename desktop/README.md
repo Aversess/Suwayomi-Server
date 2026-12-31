@@ -15,7 +15,9 @@ Au premier lancement : ouvrez **Extensions**, cliquez sur **Ajouter** (dépôt K
 Il faut Rust. Sous Linux, il faut aussi OpenGL et `libxkbcommon-x11`, plus Java 21 et `Suwayomi-Server.jar` pour les extensions (chemin dans Réglages).
 
 - Fichiers locaux : un dossier par série, avec des sous-dossiers ou des CBZ/ZIP par chapitre.
-- Clic droit sur un chapitre : télécharger. Clic droit sur une catégorie : la supprimer.
+- Clic droit sur un chapitre : lu, marque-page, téléchargement. Sur une catégorie : supprimer. Sur un champ : coller, copier.
+- Lecteur : flèches ou Espace, Ctrl + molette pour zoomer, F pour le plein écran, Échap pour fermer.
+- En cas de plantage, envoyez `%APPDATA%\suwayomi-desktop\crash.log`.
 
 ## Pas encore fait
 

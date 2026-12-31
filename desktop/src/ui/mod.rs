@@ -46,7 +46,9 @@ fn link(ui: &mut Ui, label: &str, selected: bool) -> bool {
 fn navigation(app: &mut App, ui: &mut Ui) {
     let bar = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::symmetric(20, 12));
     egui::Panel::top("nav").frame(bar).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().button_padding.x = 8.0;
             let logo = ui.add(egui::Label::new(RichText::new("◆ Suwayomi").size(21.0).strong().color(ACCENT)).sense(Sense::click()));
             if logo.clicked() {
                 go(app, Tab::Home);
