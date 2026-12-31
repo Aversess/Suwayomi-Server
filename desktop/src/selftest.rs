@@ -36,6 +36,11 @@ fn steps() -> Result<()> {
     engine.delete_category(category.id)?;
     println!("ok categories");
     engine.downloads()?;
+    engine.history()?;
+    engine.updates()?;
+    let server = engine.server_settings()?;
+    engine.save_server_settings(&server)?;
+    println!("ok history, updates, engine settings");
     println!("ok downloads, backup {} bytes", engine.create_backup()?.len());
 
     // Third-party network from here on.
@@ -59,6 +64,15 @@ fn steps() -> Result<()> {
         let image = image::load_from_memory(&engine.download(url)?).map_err(|e| e.to_string())?.into_rgba8();
         let slices = slicer::slice(&image, Params { target_ratio: 1.5, max_height: 4096 });
         engine.set_progress(chapter, 0, false)?;
+        engine.set_in_library(id, true)?;
+        engine.mark_chapters(&[chapter], serde_json::json!({ "isRead": true, "isBookmarked": true }))?;
+        let (history, updates, library) = (engine.history()?, engine.updates()?, engine.library()?);
+        if history.is_empty() || updates.is_empty() || library.is_empty() {
+            return Err(format!("empty feeds: {} {} {}", history.len(), updates.len(), library.len()));
+        }
+        engine.download_chapters(&[chapter])?;
+        engine.restore_backup(&engine.create_backup()?)?;
+        println!("ok library, marks, history {}, updates {}, download, restore", history.len(), updates.len());
         println!("ok read a page of {} ({} slices)", manga.title, slices.len());
         return Ok(());
     }

@@ -25,6 +25,9 @@ pub struct Manga {
     pub cover: Option<ImageRef>,
     pub in_library: bool,
     pub categories: Vec<i64>,
+    pub unread: usize,
+    pub downloads: usize,
+    pub added: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +43,7 @@ pub struct Chapter {
     pub read: bool,
     pub last_page: usize,
     pub downloaded: bool,
+    pub bookmarked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -116,4 +120,25 @@ pub struct Download {
     pub chapter: String,
     pub state: String,
     pub progress: f32,
+}
+
+/// A line of the history or updates feeds. `time` is in seconds since the epoch.
+#[derive(Debug, Clone)]
+pub struct Activity {
+    pub manga: Manga,
+    pub chapter: ChapterKey,
+    pub name: String,
+    pub page: usize,
+    pub read: bool,
+    pub time: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ServerSettings {
+    pub downloads_path: String,
+    pub auto_download: bool,
+    /// 0 disables automatic library updates.
+    pub update_hours: f64,
+    pub flaresolverr: bool,
+    pub flaresolverr_url: String,
 }

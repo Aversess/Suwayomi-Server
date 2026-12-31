@@ -1,11 +1,11 @@
 use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke, TextStyle, Visuals};
 use std::sync::Arc;
 
-pub const BG: Color32 = Color32::from_rgb(14, 15, 20);
-pub const PANEL: Color32 = Color32::from_rgb(20, 22, 29);
-pub const CARD: Color32 = Color32::from_rgb(29, 32, 42);
-pub const HOVER: Color32 = Color32::from_rgb(40, 44, 57);
-pub const ACCENT: Color32 = Color32::from_rgb(139, 124, 255);
+pub const BG: Color32 = Color32::from_rgb(11, 12, 17);
+pub const PANEL: Color32 = Color32::from_rgb(19, 20, 28);
+pub const CARD: Color32 = Color32::from_rgb(28, 30, 41);
+pub const HOVER: Color32 = Color32::from_rgb(42, 45, 61);
+pub const ACCENT: Color32 = Color32::from_rgb(244, 82, 120);
 pub const TEXT: Color32 = Color32::from_rgb(232, 233, 240);
 pub const MUTED: Color32 = Color32::from_rgb(143, 148, 166);
 pub const RADIUS: u8 = 10;

@@ -1,6 +1,7 @@
 //! Source filters and preferences, categories and the download queue.
 
-use super::views::{header, need_engine, primary};
+use super::views::need_engine;
+use super::widgets::{header, primary, text_field};
 use crate::app::App;
 use crate::model::*;
 use crate::theme::{CARD, MUTED, RADIUS};
@@ -170,7 +171,7 @@ pub fn categories(app: &mut App, ui: &mut Ui) {
                 }
             });
         }
-        let edit = ui.add(TextEdit::singleline(&mut app.new_category).hint_text("+ catégorie").desired_width(110.0));
+        let edit = text_field(ui, &mut app.new_category, "+ catégorie", 110.0);
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !app.new_category.trim().is_empty() {
             action = Some(Ok(app.new_category.trim().to_owned()));
         }

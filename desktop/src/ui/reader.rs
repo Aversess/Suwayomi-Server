@@ -139,7 +139,9 @@ impl Reader {
 }
 
 fn request_pages(app: &mut App) {
-    let params = Params { target_ratio: app.settings.slice_ratio, max_height: MAX_TEXTURE };
+    // Weak GPUs accept smaller textures than 4096; uploading a larger one aborts the program.
+    let limit = app.ctx.input(|i| i.max_texture_side).clamp(512, MAX_TEXTURE as usize) as u32;
+    let params = Params { target_ratio: app.settings.slice_ratio, max_height: limit };
     let engine = app.engine();
     let ctx = app.ctx.clone();
     let Some(r) = &mut app.reader else { return };
@@ -193,8 +195,8 @@ fn prepare(
 ) -> Result<(Vec<Tile>, f32), String> {
     let bytes = load_bytes(source, engine.as_deref())?;
     let mut img = image::load_from_memory(&bytes).map_err(|e| format!("Image illisible : {e}"))?;
-    if img.width() > MAX_TEXTURE {
-        img = img.resize(MAX_TEXTURE, u32::MAX, image::imageops::FilterType::Triangle);
+    if img.width() > params.max_height {
+        img = img.resize(params.max_height, u32::MAX, image::imageops::FilterType::Triangle);
     }
     let rgba = img.into_rgba8();
     let width = rgba.width() as usize;
@@ -243,6 +245,8 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     let mut mode = app.settings.mode;
     let mut width_setting = app.settings.strip_width;
     let skip_blank = app.settings.skip_blank;
+    let mut rtl = app.settings.right_to_left;
+    let mut fullscreen = app.fullscreen;
     let Some(r) = &mut app.reader else { return };
     let before = (r.page, r.chapter);
     let mut action = Action::None;
@@ -258,6 +262,12 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.selectable_value(&mut mode, ReaderMode::Paged, "Page");
                 ui.selectable_value(&mut mode, ReaderMode::Strip, "Bande");
+                if ui.button("Plein écran (F)").clicked() {
+                    fullscreen = !fullscreen;
+                }
+                if mode == ReaderMode::Paged {
+                    ui.toggle_value(&mut rtl, "Droite → gauche");
+                }
                 if mode == ReaderMode::Strip {
                     ui.add(egui::Slider::new(&mut width_setting, 360.0..=1600.0).show_value(false).text("largeur"));
                 }
@@ -312,6 +322,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         if matches!(r.pages[r.page], Page::Failed(_)) && ui.input(|i| i.key_pressed(Key::R)) {
             retry = true;
         }
+        if ui.input(|i| i.key_pressed(Key::F) || i.key_pressed(Key::F11)) {
+            fullscreen = !fullscreen;
+        }
+        // Ctrl + wheel zooms the strip.
+        let zoom = ui.input(|i| i.zoom_delta());
+        if zoom != 1.0 {
+            width_setting = (width_setting * zoom).clamp(360.0, 1600.0);
+        }
         match mode {
             ReaderMode::Strip => {
                 let width = width_setting.min(area.width());
@@ -354,8 +372,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
             ReaderMode::Paged => {
                 let clicked = response.clicked().then(|| response.interact_pointer_pos()).flatten();
-                let forward = next_key || page_down || wheel < -20.0 || clicked.is_some_and(|p| p.x > area.center().x);
-                let backward = prev_key || wheel > 20.0 || clicked.is_some_and(|p| p.x <= area.center().x);
+                // Right-to-left reading mirrors the arrows and the click zones.
+                let (ahead, behind) = if rtl { (prev_key, next_key) } else { (next_key, prev_key) };
+                let click_ahead = clicked.map(|p| (p.x > area.center().x) != rtl);
+                let forward = ahead || page_down || wheel < -20.0 || click_ahead == Some(true);
+                let backward = behind || wheel > 20.0 || click_ahead == Some(false);
                 // One turn per wheel gesture, not one per frame of smooth scrolling.
                 let now = ui.input(|i| i.time);
                 let last: f64 = ui.data(|d| d.get_temp(response.id)).unwrap_or(0.0);
@@ -388,7 +409,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     });
 
     if ui.input(|i| i.key_pressed(Key::Escape)) {
-        action = Action::Close;
+        if fullscreen { fullscreen = false } else { action = Action::Close }
     }
     if retry {
         r.pages[r.page] = Page::Empty;
@@ -402,6 +423,17 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         ui.data_mut(|d| d.insert_temp(finished_key, true));
     }
 
+    if rtl != app.settings.right_to_left {
+        app.settings.right_to_left = rtl;
+        app.mark_dirty();
+    }
+    if action == Action::Close {
+        fullscreen = false;
+    }
+    if fullscreen != app.fullscreen {
+        app.fullscreen = fullscreen;
+        app.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(fullscreen));
+    }
     if mode != app.settings.mode || width_setting != app.settings.strip_width {
         (app.settings.mode, app.settings.strip_width) = (mode, width_setting);
         app.mark_dirty();
@@ -411,7 +443,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     match action {
         Action::None => {}
-        Action::Close => app.reader = None,
+        Action::Close => {
+            app.reader = None;
+            app.refresh_remote();
+            app.refresh_feeds();
+        }
         Action::NextChapter => app.open_chapter(chapter + 1),
         Action::PreviousChapter => app.open_chapter(chapter - 1),
     }

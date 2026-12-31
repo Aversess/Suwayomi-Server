@@ -2,6 +2,7 @@
 //! Java/Android extensions. This module starts it and talks to its GraphQL API.
 
 pub mod extra;
+mod social;
 
 use crate::model::{Chapter, ChapterKey, Extension, ImageRef, Manga, MangaKey, Source};
 use serde_json::{Value, json};
@@ -30,7 +31,7 @@ pub fn kill_all() {
     }
 }
 
-const MANGA_FIELDS: &str = "id title author description genre thumbnailUrl inLibrary categories { nodes { id } }";
+const MANGA_FIELDS: &str = "id title author description genre thumbnailUrl inLibrary categories { nodes { id } } unreadCount downloadCount inLibraryAt";
 
 impl Engine {
     fn with_base(base: String, pid: Option<u32>) -> Self {
@@ -140,6 +141,9 @@ impl Engine {
             genres: list(&v["genre"]).iter().filter_map(|g| g.as_str().map(str::to_owned)).collect(),
             cover: v["thumbnailUrl"].as_str().map(|u| ImageRef::Url(self.absolute(u))),
             in_library: v["inLibrary"].as_bool().unwrap_or_default(),
+            unread: v["unreadCount"].as_u64().unwrap_or_default() as usize,
+            downloads: v["downloadCount"].as_u64().unwrap_or_default() as usize,
+            added: social::number(&v["inLibraryAt"]),
             categories: list(&v["categories"]["nodes"]).iter().filter_map(|c| c["id"].as_i64()).collect(),
         }
     }
@@ -186,13 +190,14 @@ impl Engine {
         let data = self.gql(
             &format!(
                 "query($id: Int!) {{ manga(id: $id) {{ {MANGA_FIELDS} }} \
-                 chapters(condition: {{mangaId: $id}}, order: [{{by: SOURCE_ORDER, byType: ASC}}]) {{ nodes {{ id name isRead lastPageRead isDownloaded }} }} }}"
+                 chapters(condition: {{mangaId: $id}}, order: [{{by: SOURCE_ORDER, byType: ASC}}]) {{ nodes {{ id name isRead isBookmarked lastPageRead isDownloaded }} }} }}"
             ),
             json!({ "id": id }),
         )?;
         let chapters = list(&data["chapters"]["nodes"])
             .iter()
             .map(|c| Chapter {
+                bookmarked: c["isBookmarked"].as_bool().unwrap_or_default(),
                 downloaded: c["isDownloaded"].as_bool().unwrap_or_default(),
                 key: ChapterKey::Remote(c["id"].as_i64().unwrap_or_default()),
                 name: c["name"].as_str().unwrap_or_default().to_owned(),

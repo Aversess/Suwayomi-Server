@@ -19,6 +19,21 @@ pub struct Progress {
     pub read: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalRead {
+    pub series: PathBuf,
+    pub chapter: PathBuf,
+    pub time: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum LibrarySort {
+    #[default]
+    Title,
+    Unread,
+    Added,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -33,6 +48,12 @@ pub struct Settings {
     pub skip_blank: bool,
     pub strip_width: f32,
     pub progress: HashMap<String, Progress>,
+    pub history: Vec<LocalRead>,
+    pub sort: LibrarySort,
+    pub only_unread: bool,
+    pub only_downloaded: bool,
+    /// Paged reading from right to left, as in Japanese manga.
+    pub right_to_left: bool,
 }
 
 impl Default for Settings {
@@ -48,8 +69,17 @@ impl Default for Settings {
             skip_blank: true,
             strip_width: 760.0,
             progress: HashMap::new(),
+            history: Vec::new(),
+            sort: LibrarySort::Title,
+            only_unread: false,
+            only_downloaded: false,
+            right_to_left: false,
         }
     }
+}
+
+pub fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
 fn home() -> PathBuf {
@@ -109,6 +139,12 @@ impl Settings {
             }),
             Err(_) => Self::default(),
         }
+    }
+
+    pub fn remember(&mut self, series: PathBuf, chapter: PathBuf) {
+        self.history.retain(|h| h.series != series);
+        self.history.insert(0, LocalRead { series, chapter, time: now() });
+        self.history.truncate(100);
     }
 
     pub fn save(&self) -> std::io::Result<()> {

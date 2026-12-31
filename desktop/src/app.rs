@@ -29,7 +29,11 @@ impl Pool {
                 loop {
                     let job = rx.lock().unwrap().recv();
                     let Ok(job) = job else { break };
-                    if results.send(job()).is_err() {
+                    // A bad image or answer must not take a worker thread down with it.
+                    let apply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| {
+                        Box::new(|app: &mut App| app.toast("Une opération a échoué (détails dans crash.log)."))
+                    });
+                    if results.send(apply).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -46,7 +50,11 @@ impl Pool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
+    Home,
     Library,
+    Updates,
+    History,
+    Search,
     Browse,
     Extensions,
     Downloads,
@@ -94,6 +102,18 @@ pub struct App {
     pub local: Vec<Manga>,
     pub remote: Vec<Manga>,
     pub library_filter: String,
+    pub history: Vec<Activity>,
+    pub updates: Vec<Activity>,
+    pub search_query: String,
+    /// One entry per source searched; `None` while waiting.
+    pub search_results: Vec<(Source, Option<Result<Vec<Manga>>>)>,
+    search_generation: u64,
+    pub server: Option<ServerSettings>,
+    pub fullscreen: bool,
+    pub chapter_filter: String,
+    pub chapters_ascending: bool,
+    /// Chapter to open as soon as the series opened from a feed has loaded.
+    wanted_chapter: Option<ChapterKey>,
     pub categories: Vec<Category>,
     pub category: Option<i64>,
     pub new_category: String,
@@ -129,12 +149,22 @@ impl App {
         let (tx, results) = channel();
         let mut app = Self {
             settings: Settings::load(),
-            tab: Tab::Library,
+            tab: Tab::Home,
             engine: EngineState::Off(String::new()),
             engine_generation: 0,
             local: Vec::new(),
             remote: Vec::new(),
             library_filter: String::new(),
+            history: Vec::new(),
+            updates: Vec::new(),
+            search_query: String::new(),
+            search_results: Vec::new(),
+            search_generation: 0,
+            server: None,
+            fullscreen: false,
+            chapter_filter: String::new(),
+            chapters_ascending: false,
+            wanted_chapter: None,
             categories: Vec::new(),
             category: None,
             new_category: String::new(),
@@ -218,6 +248,10 @@ impl App {
         self.sources.clear();
         self.extensions.clear();
         self.categories.clear();
+        self.history.clear();
+        self.updates.clear();
+        self.server = None;
+        self.search_results.clear();
         self.preferences = None;
         self.browse = Browse::default();
         if url.is_empty() && jar.as_os_str().is_empty() {
@@ -240,6 +274,7 @@ impl App {
                     Ok(engine) => {
                         app.engine = EngineState::Ready(Arc::new(engine));
                         app.refresh_remote();
+                        app.refresh_feeds();
                     }
                     Err(e) => app.engine = EngineState::Off(e),
                 }
@@ -303,6 +338,7 @@ impl App {
                 if let Some(d) = &mut self.details {
                     (d.chapters, d.loading) = (chapters, false);
                 }
+                self.open_wanted();
             }
             MangaKey::Remote(id) => self.call(
                 move |e| e.details(id),
@@ -318,9 +354,131 @@ impl App {
                         }
                         Err(e) => app.toast(e),
                     }
+                    app.open_wanted();
                 },
             ),
         }
+    }
+
+    pub fn resume(&mut self, activity: &Activity) {
+        self.wanted_chapter = Some(activity.chapter.clone());
+        self.open_manga(activity.manga.clone());
+    }
+
+    fn open_wanted(&mut self) {
+        let Some(wanted) = self.wanted_chapter.take() else { return };
+        if let Some(i) = self.details.as_ref().and_then(|d| d.chapters.iter().position(|c| c.key == wanted)) {
+            self.open_chapter(i);
+        }
+    }
+
+    pub fn refresh_feeds(&mut self) {
+        if self.engine().is_none() {
+            return;
+        }
+        self.call(
+            |e| Ok((e.history()?, e.updates()?)),
+            |app, result| match result {
+                Ok((history, updates)) => (app.history, app.updates) = (history, updates),
+                Err(e) => app.toast(e),
+            },
+        );
+    }
+
+    /// Engine and local reading history, newest first.
+    pub fn full_history(&self) -> Vec<Activity> {
+        let local = self.settings.history.iter().filter_map(|h| {
+            let manga = self.local.iter().find(|m| m.key == MangaKey::Local(h.series.clone()))?;
+            let progress = self.settings.progress.get(&*h.chapter.to_string_lossy()).copied().unwrap_or_default();
+            Some(Activity {
+                manga: manga.clone(),
+                chapter: ChapterKey::Local(h.chapter.clone()),
+                name: h.chapter.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+                page: progress.page,
+                read: progress.read,
+                time: h.time,
+            })
+        });
+        let mut all: Vec<Activity> = self.history.iter().cloned().chain(local).collect();
+        all.sort_by_key(|a| std::cmp::Reverse(a.time));
+        all
+    }
+
+    pub fn mark_chapters(&mut self, ids: Vec<i64>, read: Option<bool>, bookmarked: Option<bool>) {
+        let mut patch = serde_json::Map::new();
+        if let Some(r) = read {
+            patch.insert("isRead".into(), r.into());
+            patch.insert("lastPageRead".into(), 0.into());
+        }
+        if let Some(b) = bookmarked {
+            patch.insert("isBookmarked".into(), b.into());
+        }
+        self.apply_marks(|c| matches!(c.key, ChapterKey::Remote(id) if ids.contains(&id)), read, bookmarked);
+        self.engine_action(move |e| e.mark_chapters(&ids, patch.into()));
+    }
+
+    pub fn mark_local(&mut self, path: PathBuf, read: bool) {
+        self.apply_marks(|c| c.key == ChapterKey::Local(path.clone()), Some(read), None);
+        self.settings.progress.insert(path.to_string_lossy().into_owned(), Progress { page: 0, read });
+        self.mark_dirty();
+    }
+
+    fn apply_marks(&mut self, wanted: impl Fn(&Chapter) -> bool, read: Option<bool>, bookmarked: Option<bool>) {
+        for c in self.details.iter_mut().flat_map(|d| &mut d.chapters).filter(|c| wanted(c)) {
+            if let Some(r) = read {
+                (c.read, c.last_page) = (r, 0);
+            }
+            if let Some(b) = bookmarked {
+                c.bookmarked = b;
+            }
+        }
+    }
+
+    /// Searches every source of the chosen language at once.
+    pub fn global_search(&mut self) {
+        let query = self.search_query.trim().to_owned();
+        let Some(engine) = self.engine() else { return };
+        if query.is_empty() {
+            return;
+        }
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        let lang = self.extension_lang.clone();
+        let sources: Vec<Source> =
+            self.sources.iter().filter(|s| lang.is_empty() || s.lang == lang || s.lang == "all").take(30).cloned().collect();
+        self.search_results = sources.iter().map(|s| (s.clone(), None)).collect();
+        for (i, source) in sources.into_iter().enumerate() {
+            let (engine, query) = (engine.clone(), query.clone());
+            self.api.run(move || {
+                let found = engine.browse(&source.id, "SEARCH", &query, 1, &[]).map(|r| r.0);
+                Box::new(move |app| {
+                    if generation == app.search_generation
+                        && let Some(slot) = app.search_results.get_mut(i)
+                    {
+                        slot.1 = Some(found);
+                    }
+                })
+            });
+        }
+    }
+
+    pub fn load_server_settings(&mut self) {
+        self.server = Some(ServerSettings::default());
+        self.call(Engine::server_settings, |app, result| match result {
+            Ok(s) => app.server = Some(s),
+            Err(e) => app.toast(e),
+        });
+    }
+
+    pub fn save_server_settings(&mut self) {
+        let Some(s) = self.server.clone() else { return };
+        self.call(
+            move |e| e.save_server_settings(&s),
+            |app, result| match result {
+                Ok(()) => app.toast("Réglages du moteur enregistrés."),
+                Err(e) => app.toast(e),
+            },
+        );
     }
 
     pub fn toggle_library(&mut self, id: i64, value: bool) {
@@ -342,6 +500,10 @@ impl App {
 
     pub fn open_chapter(&mut self, index: usize) {
         let Some(chapter) = self.details.as_ref().and_then(|d| d.chapters.get(index)).cloned() else { return };
+        if let (Some(MangaKey::Local(series)), ChapterKey::Local(path)) = (self.details.as_ref().map(|d| d.manga.key.clone()), &chapter.key) {
+            self.settings.remember(series, path.clone());
+            self.mark_dirty();
+        }
         let resume = if chapter.read { 0 } else { chapter.last_page };
         let reader = Reader::new(index, chapter.name.clone(), resume);
         let token = reader.token;
