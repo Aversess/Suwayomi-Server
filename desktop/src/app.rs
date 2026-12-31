@@ -470,7 +470,7 @@ impl eframe::App for App {
         self.show_toast(&ui.ctx().clone());
     }
 
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.settings.save();
         crate::engine::kill_all();
     }
