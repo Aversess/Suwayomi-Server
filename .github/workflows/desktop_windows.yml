@@ -27,7 +27,10 @@ jobs:
           java-version: 21
       - name: Build the extension engine
         shell: bash
-        run: ./gradlew :server:shadowJar --no-daemon
+        run: |
+          # Use the Android stubs branch of this repository: it matches this source tree.
+          sed -i "s#github.com/Suwayomi/Suwayomi-Server/raw/android-jar/#github.com/${GITHUB_REPOSITORY}/raw/android-jar/#" build.gradle.kts
+          ./gradlew :server:shadowJar --no-daemon
       - name: Build the interface
         working-directory: desktop
         env:
