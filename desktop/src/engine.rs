@@ -1,6 +1,8 @@
 //! The Mihon engine: Suwayomi-Server running headless (no web UI), which is what executes the
 //! Java/Android extensions. This module starts it and talks to its GraphQL API.
 
+pub mod extra;
+
 use crate::model::{Chapter, ChapterKey, Extension, ImageRef, Manga, MangaKey, Source};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -28,7 +30,7 @@ pub fn kill_all() {
     }
 }
 
-const MANGA_FIELDS: &str = "id title author description genre thumbnailUrl inLibrary";
+const MANGA_FIELDS: &str = "id title author description genre thumbnailUrl inLibrary categories { nodes { id } }";
 
 impl Engine {
     fn with_base(base: String, pid: Option<u32>) -> Self {
@@ -56,7 +58,10 @@ impl Engine {
         let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
         let log = std::fs::File::create(root.join("engine.log")).map_err(|e| e.to_string())?;
         let prop = |k: &str, v: &str| format!("-Dsuwayomi.tachidesk.config.server.{k}={v}");
-        let child = Command::new(java)
+        let mut command = Command::new(java);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // no console window
+        let child = command
             .arg(prop("rootDir", &root.to_string_lossy()))
             .arg(prop("ip", "127.0.0.1"))
             .arg(prop("port", &port.to_string()))
@@ -64,6 +69,7 @@ impl Engine {
             .arg(prop("initialOpenInBrowserEnabled", "false"))
             .arg(prop("systemTrayEnabled", "false"))
             .arg(prop("kcefEnabled", "false"))
+            .arg(prop("downloadAsCbz", "true"))
             .arg("-jar")
             .arg(jar)
             .stdin(Stdio::null())
@@ -134,6 +140,7 @@ impl Engine {
             genres: list(&v["genre"]).iter().filter_map(|g| g.as_str().map(str::to_owned)).collect(),
             cover: v["thumbnailUrl"].as_str().map(|u| ImageRef::Url(self.absolute(u))),
             in_library: v["inLibrary"].as_bool().unwrap_or_default(),
+            categories: list(&v["categories"]["nodes"]).iter().filter_map(|c| c["id"].as_i64()).collect(),
         }
     }
 
@@ -160,10 +167,10 @@ impl Engine {
     }
 
     /// `kind` is POPULAR, LATEST or SEARCH. Returns the page and whether another one exists.
-    pub fn browse(&self, source: &str, kind: &str, query: &str, page: u32) -> Result<(Vec<Manga>, bool)> {
+    pub fn browse(&self, source: &str, kind: &str, query: &str, page: u32, filters: &[Value]) -> Result<(Vec<Manga>, bool)> {
         let data = self.gql(
             &format!("mutation($input: FetchSourceMangaInput!) {{ fetchSourceManga(input: $input) {{ hasNextPage mangas {{ {MANGA_FIELDS} }} }} }}"),
-            json!({ "input": { "source": source, "type": kind, "page": page, "query": query } }),
+            json!({ "input": { "source": source, "type": kind, "page": page, "query": query, "filters": filters } }),
         )?;
         let result = &data["fetchSourceManga"];
         let mangas = list(&result["mangas"]).iter().map(|m| self.manga(m)).collect();
@@ -179,13 +186,14 @@ impl Engine {
         let data = self.gql(
             &format!(
                 "query($id: Int!) {{ manga(id: $id) {{ {MANGA_FIELDS} }} \
-                 chapters(condition: {{mangaId: $id}}, order: [{{by: SOURCE_ORDER, byType: ASC}}]) {{ nodes {{ id name isRead lastPageRead }} }} }}"
+                 chapters(condition: {{mangaId: $id}}, order: [{{by: SOURCE_ORDER, byType: ASC}}]) {{ nodes {{ id name isRead lastPageRead isDownloaded }} }} }}"
             ),
             json!({ "id": id }),
         )?;
         let chapters = list(&data["chapters"]["nodes"])
             .iter()
             .map(|c| Chapter {
+                downloaded: c["isDownloaded"].as_bool().unwrap_or_default(),
                 key: ChapterKey::Remote(c["id"].as_i64().unwrap_or_default()),
                 name: c["name"].as_str().unwrap_or_default().to_owned(),
                 read: c["isRead"].as_bool().unwrap_or_default(),

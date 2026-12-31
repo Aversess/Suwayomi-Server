@@ -1,3 +1,4 @@
+mod extra;
 pub mod reader;
 mod views;
 
@@ -16,6 +17,7 @@ pub fn shell(app: &mut App, ui: &mut Ui) {
             (Tab::Library, "Bibliothèque"),
             (Tab::Browse, "Explorer"),
             (Tab::Extensions, "Extensions"),
+            (Tab::Downloads, "Téléchargements"),
             (Tab::Settings, "Réglages"),
         ] {
             let selected = app.tab == tab;
@@ -29,7 +31,7 @@ pub fn shell(app: &mut App, ui: &mut Ui) {
                 ui.painter().rect_filled(bar, 2.0, ACCENT);
             }
             if response.clicked() {
-                (app.tab, app.details) = (tab, None);
+                (app.tab, app.details, app.preferences) = (tab, None, None);
                 if tab == Tab::Extensions && app.extensions.is_empty() && app.engine().is_some() {
                     app.load_extensions(None);
                 }
@@ -50,13 +52,16 @@ pub fn shell(app: &mut App, ui: &mut Ui) {
     });
     let body = egui::Frame::new().fill(theme::BG).inner_margin(22.0);
     egui::CentralPanel::default().frame(body).show(ui, |ui| {
-        if app.details.is_some() {
+        if app.preferences.is_some() {
+            extra::preferences(app, ui);
+        } else if app.details.is_some() {
             views::details(app, ui);
         } else {
             match app.tab {
                 Tab::Library => views::library(app, ui),
                 Tab::Browse => views::browse(app, ui),
                 Tab::Extensions => views::extensions(app, ui),
+                Tab::Downloads => extra::downloads(app, ui),
                 Tab::Settings => views::settings(app, ui),
             }
         }

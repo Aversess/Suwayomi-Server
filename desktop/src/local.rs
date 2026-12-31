@@ -125,6 +125,7 @@ pub fn scan(root: &Path) -> Vec<Manga> {
                 genres: Vec::new(),
                 cover,
                 in_library: true,
+                categories: Vec::new(),
                 key: MangaKey::Local(path),
             })
         })
@@ -134,7 +135,7 @@ pub fn scan(root: &Path) -> Vec<Manga> {
 pub fn chapters(series: &Path) -> Vec<Chapter> {
     chapter_paths(series)
         .into_iter()
-        .map(|p| Chapter { name: name_of(&p), key: ChapterKey::Local(p), read: false, last_page: 0 })
+        .map(|p| Chapter { name: name_of(&p), key: ChapterKey::Local(p), read: false, last_page: 0, downloaded: false })
         .collect()
 }
 

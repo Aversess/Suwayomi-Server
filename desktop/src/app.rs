@@ -49,6 +49,7 @@ pub enum Tab {
     Library,
     Browse,
     Extensions,
+    Downloads,
     Settings,
 }
 
@@ -79,6 +80,8 @@ pub struct Browse {
     pub results: Vec<Manga>,
     pub page: u32,
     pub has_next: bool,
+    pub filters: Vec<Filter>,
+    pub show_filters: bool,
     pub loading: bool,
     generation: u64,
 }
@@ -91,6 +94,14 @@ pub struct App {
     pub local: Vec<Manga>,
     pub remote: Vec<Manga>,
     pub library_filter: String,
+    pub categories: Vec<Category>,
+    pub category: Option<i64>,
+    pub new_category: String,
+    pub preferences: Option<(Source, Vec<Preference>)>,
+    pub downloads: Vec<Download>,
+    pub downloader_running: bool,
+    pub backup_path: String,
+    downloads_polled: Option<Instant>,
     pub details: Option<Details>,
     pub reader: Option<Reader>,
     pub sources: Vec<Source>,
@@ -124,6 +135,14 @@ impl App {
             local: Vec::new(),
             remote: Vec::new(),
             library_filter: String::new(),
+            categories: Vec::new(),
+            category: None,
+            new_category: String::new(),
+            preferences: None,
+            downloads: Vec::new(),
+            downloader_running: false,
+            backup_path: String::new(),
+            downloads_polled: None,
             details: None,
             reader: None,
             sources: Vec::new(),
@@ -198,6 +217,8 @@ impl App {
         self.remote.clear();
         self.sources.clear();
         self.extensions.clear();
+        self.categories.clear();
+        self.preferences = None;
         self.browse = Browse::default();
         if url.is_empty() && jar.as_os_str().is_empty() {
             self.engine = EngineState::Off("Aucun moteur configuré : seuls les fichiers locaux sont disponibles.".into());
@@ -228,9 +249,9 @@ impl App {
 
     pub fn refresh_remote(&mut self) {
         self.call(
-            |e| Ok((e.library()?, e.sources()?)),
+            |e| Ok((e.library()?, e.sources()?, e.categories()?)),
             |app, result| match result {
-                Ok((library, sources)) => (app.remote, app.sources) = (library, sources),
+                Ok((library, sources, categories)) => (app.remote, app.sources, app.categories) = (library, sources, categories),
                 Err(e) => app.toast(e),
             },
         );
@@ -376,8 +397,9 @@ impl App {
             self.browse.results.clear();
         }
         let (kind, query) = (self.browse.kind, self.browse.query.clone());
+        let filters = crate::engine::extra::filter_changes(&self.browse.filters);
         self.call(
-            move |e| e.browse(&source.id, kind, &query, page),
+            move |e| e.browse(&source.id, kind, &query, page, &filters),
             move |app, result| {
                 if generation != app.browse.generation {
                     return;
@@ -425,6 +447,101 @@ impl App {
                 }
                 app.load_extensions(None);
                 app.refresh_remote();
+            },
+        );
+    }
+
+    /// A change on the engine, followed by a library refresh.
+    pub fn engine_action(&mut self, work: impl FnOnce(&Engine) -> Result<()> + Send + 'static) {
+        self.call(work, |app, result| {
+            if let Err(e) = result {
+                app.toast(e);
+            }
+            app.downloads_polled = None;
+            app.refresh_remote();
+        });
+    }
+
+    pub fn open_source(&mut self, source: Source) {
+        let id = source.id.clone();
+        self.browse.source = Some(source);
+        self.browse.kind = "POPULAR";
+        self.browse.query.clear();
+        self.browse.filters.clear();
+        self.browse(1);
+        let wanted = id.clone();
+        self.call(
+            move |e| e.filters(&id),
+            move |app, result| {
+                if app.browse.source.as_ref().is_some_and(|s| s.id == wanted) {
+                    match result {
+                        Ok(filters) => app.browse.filters = filters,
+                        Err(e) => app.toast(e),
+                    }
+                }
+            },
+        );
+    }
+
+    pub fn open_preferences(&mut self, source: Source) {
+        let id = source.id.clone();
+        self.preferences = Some((source, Vec::new()));
+        self.call(move |e| e.preferences(&id), Self::preferences_loaded);
+    }
+
+    pub fn set_preference(&mut self, position: usize, kind: PreferenceKind) {
+        let Some((source, _)) = &self.preferences else { return };
+        let id = source.id.clone();
+        self.call(move |e| e.set_preference(&id, position, &kind), Self::preferences_loaded);
+    }
+
+    fn preferences_loaded(&mut self, result: Result<Vec<Preference>>) {
+        match result {
+            Ok(list) => {
+                if let Some((_, current)) = &mut self.preferences {
+                    *current = list;
+                }
+            }
+            Err(e) => self.toast(e),
+        }
+    }
+
+    /// Refreshes the queue about once a second while it is on screen.
+    pub fn poll_downloads(&mut self) {
+        self.ctx.request_repaint_after(Duration::from_secs(1));
+        if self.downloads_polled.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.downloads_polled = Some(Instant::now());
+        self.call(Engine::downloads, |app, result| match result {
+            Ok((running, queue)) => (app.downloader_running, app.downloads) = (running, queue),
+            Err(e) => app.toast(e),
+        });
+    }
+
+    pub fn save_backup(&mut self) {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let path = store::data_dir().join(format!("sauvegarde-{stamp}.tachibk"));
+        self.call(
+            move |e| {
+                let bytes = e.create_backup()?;
+                std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+                Ok(path)
+            },
+            |app, result| match result {
+                Ok(path) => app.toast(format!("Sauvegarde : {}", path.display())),
+                Err(e) => app.toast(e),
+            },
+        );
+    }
+
+    pub fn restore_backup(&mut self) {
+        let path = PathBuf::from(self.backup_path.trim().trim_matches('"'));
+        self.call(
+            move |e| e.restore_backup(&std::fs::read(&path).map_err(|e| e.to_string())?),
+            |app, result| match result {
+                Ok(()) => app.toast("Restauration lancée, actualisez la bibliothèque dans un instant."),
+                Err(e) => app.toast(e),
             },
         );
     }

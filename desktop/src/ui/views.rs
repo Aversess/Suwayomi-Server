@@ -1,4 +1,4 @@
-use super::{grid, paint_cover};
+use super::{extra, grid, paint_cover};
 use crate::app::{App, EngineState, Tab};
 use crate::model::*;
 use crate::store::ReaderMode;
@@ -9,7 +9,7 @@ fn matches(haystack: &str, needle: &str) -> bool {
     needle.is_empty() || haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-fn header(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
+pub(super) fn header(ui: &mut Ui, title: &str, right: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.heading(title);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
@@ -26,13 +26,15 @@ fn search_box(ui: &mut Ui, value: &mut String, hint: &str) -> egui::Response {
     ui.add(TextEdit::singleline(value).hint_text(hint).desired_width(240.0).margin(vec2(10.0, 7.0)))
 }
 
-fn primary(text: &str) -> Button<'_> {
+pub(super) fn primary(text: &str) -> Button<'_> {
     Button::new(RichText::new(text).color(Color32::WHITE).strong()).fill(ACCENT)
 }
 
 pub fn library(app: &mut App, ui: &mut Ui) {
-    let mut refresh = false;
+    let (mut refresh, mut update) = (false, false);
+    let online = app.engine().is_some();
     header(ui, "Bibliothèque", |ui| {
+        update = online && ui.button("Chercher de nouveaux chapitres").clicked();
         refresh = ui.button("Actualiser").clicked();
         search_box(ui, &mut app.library_filter, "Filtrer…");
     });
@@ -42,8 +44,14 @@ pub fn library(app: &mut App, ui: &mut Ui) {
             app.refresh_remote();
         }
     }
+    if update {
+        app.engine_action(|e| e.update_library());
+        app.toast("Recherche de nouveaux chapitres lancée.");
+    }
+    extra::categories(app, ui);
     let filter = app.library_filter.clone();
-    let shown: Vec<Manga> = app.remote.iter().chain(&app.local).filter(|m| matches(&m.title, &filter)).cloned().collect();
+    let category = app.category;
+    let shown: Vec<Manga> = app.remote.iter().chain(&app.local).filter(|m| matches(&m.title, &filter) && category.is_none_or(|c| m.categories.contains(&c))).cloned().collect();
     if shown.is_empty() {
         empty(ui, "Rien ici pour l'instant.\nAjoutez des séries depuis Explorer, ou indiquez votre dossier de mangas dans Réglages.");
         return;
@@ -96,6 +104,34 @@ pub fn details(app: &mut App, ui: &mut Ui) {
                         if ui.button(label).clicked() {
                             app.toggle_library(id, !manga.in_library);
                         }
+                        if manga.in_library && !app.categories.is_empty() {
+                            ui.menu_button("Catégories", |ui| {
+                                for c in app.categories.clone() {
+                                    let mut member = manga.categories.contains(&c.id);
+                                    if ui.checkbox(&mut member, &c.name).changed() {
+                                        if let Some(d) = &mut app.details {
+                                            d.manga.categories.retain(|x| *x != c.id);
+                                            if member {
+                                                d.manga.categories.push(c.id);
+                                            }
+                                        }
+                                        app.engine_action(move |e| e.set_category(id, c.id, member));
+                                    }
+                                }
+                            });
+                        }
+                        let missing: Vec<i64> = chapters
+                            .iter()
+                            .filter(|c| !c.read && !c.downloaded)
+                            .filter_map(|c| match c.key {
+                                ChapterKey::Remote(id) => Some(id),
+                                ChapterKey::Local(_) => None,
+                            })
+                            .collect();
+                        if !missing.is_empty() && ui.button("Télécharger les non lus").clicked() {
+                            app.toast(format!("{} chapitre(s) ajoutés à la file", missing.len()));
+                            app.engine_action(move |e| e.download_chapters(&missing));
+                        }
                     }
                 });
                 ui.add_space(6.0);
@@ -122,13 +158,29 @@ pub fn details(app: &mut App, ui: &mut Ui) {
             let colour = if chapter.read { MUTED } else { crate::theme::TEXT };
             let font = egui::FontId::proportional(14.0);
             ui.painter().text(rect.left_center() + vec2(14.0, 0.0), egui::Align2::LEFT_CENTER, &chapter.name, font.clone(), colour);
-            let status = if chapter.read {
+            if let ChapterKey::Remote(id) = chapter.key {
+                response.context_menu(|ui| {
+                    let label = if chapter.downloaded { "Supprimer le téléchargement" } else { "Télécharger" };
+                    if ui.button(label).clicked() {
+                        if chapter.downloaded {
+                            app.engine_action(move |e| e.delete_download(id));
+                        } else {
+                            app.engine_action(move |e| e.download_chapters(&[id]));
+                        }
+                        ui.close();
+                    }
+                });
+            }
+            let mut status = if chapter.read {
                 "Lu".to_owned()
             } else if chapter.last_page > 0 {
                 format!("Page {}", chapter.last_page + 1)
             } else {
                 String::new()
             };
+            if chapter.downloaded {
+                status = format!("⬇ {status}");
+            }
             ui.painter().text(rect.right_center() - vec2(14.0, 0.0), egui::Align2::RIGHT_CENTER, status, font, MUTED);
             if response.clicked() {
                 open = Some(i);
@@ -141,7 +193,7 @@ pub fn details(app: &mut App, ui: &mut Ui) {
 }
 
 /// Explains why online features are unavailable. Returns false if they are.
-fn need_engine(app: &mut App, ui: &mut Ui) -> bool {
+pub(super) fn need_engine(app: &mut App, ui: &mut Ui) -> bool {
     match &app.engine {
         EngineState::Ready(_) => return true,
         EngineState::Starting => {
@@ -172,19 +224,25 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
         if app.sources.is_empty() {
             empty(ui, "Aucune source. Installez une extension dans l'onglet Extensions.");
         }
-        let mut chosen = None;
+        let (mut chosen, mut settings) = (None, None);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for s in app.sources.iter().filter(|s| matches(&s.name, &app.browse.source_filter)) {
                 let button = Button::new(&s.name).right_text(RichText::new(s.lang.to_uppercase()).color(MUTED));
-                if ui.add(button.min_size(vec2(ui.available_width(), 42.0))).clicked() {
-                    chosen = Some(s.clone());
-                }
+                ui.horizontal(|ui| {
+                    if ui.add(button.min_size(vec2(ui.available_width() - 110.0, 42.0))).clicked() {
+                        chosen = Some(s.clone());
+                    }
+                    if ui.add(Button::new("Réglages").min_size(vec2(100.0, 42.0))).clicked() {
+                        settings = Some(s.clone());
+                    }
+                });
             }
         });
         if let Some(source) = chosen {
-            (app.browse.source, app.browse.kind) = (Some(source), "POPULAR");
-            app.browse.query.clear();
-            app.browse(1);
+            app.open_source(source);
+        }
+        if let Some(source) = settings {
+            app.open_preferences(source);
         }
         return;
     }
@@ -211,12 +269,17 @@ pub fn browse(app: &mut App, ui: &mut Ui) {
             app.browse.kind = "SEARCH";
             reload = true;
         }
+        ui.toggle_value(&mut app.browse.show_filters, "Filtres");
     });
     if back {
         app.browse.source = None;
         return;
     }
     if reload {
+        app.browse(1);
+    }
+    if app.browse.show_filters && extra::filters(app, ui) {
+        app.browse.kind = "SEARCH";
         app.browse(1);
     }
     ui.add_space(8.0);
@@ -315,6 +378,7 @@ pub fn extensions(app: &mut App, ui: &mut Ui) {
 pub fn settings(app: &mut App, ui: &mut Ui) {
     header(ui, "Réglages", |_| {});
     let (mut restart, mut rescan, mut changed) = (false, false, false);
+    let (mut backup, mut restore) = (false, false);
     ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         let s = &mut app.settings;
         let mut field = |ui: &mut Ui, label: &str, value: &mut String, hint: &str| {
@@ -335,6 +399,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             ui.label(RichText::new(why).color(MUTED));
         }
         ui.add_space(14.0);
+        ui.label(RichText::new("Sauvegardes (compatibles Mihon)").strong());
+        backup = ui.button("Créer une sauvegarde").clicked();
+        ui.horizontal(|ui| {
+            ui.add(TextEdit::singleline(&mut app.backup_path).hint_text("chemin d'un fichier .tachibk").desired_width(400.0));
+            restore = ui.button("Restaurer").clicked();
+        });
+        ui.add_space(14.0);
         ui.label(RichText::new("Lecteur et découpage").strong());
         ui.horizontal(|ui| {
             changed |= ui.selectable_value(&mut s.mode, ReaderMode::Strip, "Bande continue").changed();
@@ -351,5 +422,11 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
     }
     if restart {
         app.start_engine();
+    }
+    if backup {
+        app.save_backup();
+    }
+    if restore {
+        app.restore_backup();
     }
 }

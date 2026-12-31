@@ -24,6 +24,7 @@ pub struct Manga {
     pub genres: Vec<String>,
     pub cover: Option<ImageRef>,
     pub in_library: bool,
+    pub categories: Vec<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub struct Chapter {
     pub name: String,
     pub read: bool,
     pub last_page: usize,
+    pub downloaded: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,4 +58,62 @@ pub struct Extension {
     pub version: String,
     pub installed: bool,
     pub has_update: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tri {
+    Ignore,
+    Include,
+    Exclude,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilterKind {
+    Label,
+    Select(Vec<String>, usize),
+    Text(String),
+    Check(bool),
+    Tri(Tri),
+    Sort(Vec<String>, Option<(usize, bool)>),
+    Group(Vec<Filter>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filter {
+    pub position: usize,
+    pub name: String,
+    pub initial: FilterKind,
+    pub kind: FilterKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum PreferenceKind {
+    Switch(bool),
+    Check(bool),
+    Text(String),
+    /// Selected value and (label, value) entries.
+    List(String, Vec<(String, String)>),
+    Multi(Vec<String>, Vec<(String, String)>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Preference {
+    pub position: usize,
+    pub title: String,
+    pub summary: String,
+    pub kind: PreferenceKind,
+}
+
+#[derive(Debug, Clone)]
+pub struct Category {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Download {
+    pub manga: String,
+    pub chapter: String,
+    pub state: String,
+    pub progress: f32,
 }
