@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-pub const KEIYOUSHI_INDEX: &str = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.min.json";
+pub const KEIYOUSHI_INDEX: &str = "https://raw.githubusercontent.com/keiyoushi/extensions/repo/index.pb";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ReaderMode {
